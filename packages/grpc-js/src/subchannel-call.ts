@@ -133,6 +133,25 @@ export class Http2SubchannelCall implements SubchannelCall {
 
   private unpushedReadMessages: Buffer[] = [];
 
+  /**
+   * Total bytes currently held in `unpushedReadMessages`. When the
+   * application never reads, messages accumulate here with no bound
+   * unless the underlying HTTP/2 stream is paused, so this counter
+   * backs the budget in `tryPush` below.
+   */
+  private unpushedReadMessagesBytes = 0;
+
+  /**
+   * Bound on the total bytes buffered in `unpushedReadMessages` while
+   * the application is not reading. Four times the per-message cap:
+   * large enough to absorb a burst of full-size messages, small
+   * enough that a never-read stream cannot grow the process without
+   * bound. Once the buffered bytes exceed this, `tryPush` pauses the
+   * HTTP/2 stream (applying flow-control backpressure to the server)
+   * until the application drains the buffer via `startRead()`.
+   */
+  private readonly maxUnpushedReadMessagesBytes: number;
+
   private httpStatusCode: number | undefined;
 
   // This is populated (non-null) if and only if the call has ended
@@ -152,6 +171,7 @@ export class Http2SubchannelCall implements SubchannelCall {
     private readonly callId: number
   ) {
     const maxReceiveMessageLength = transport.getOptions()['grpc.max_receive_message_length'] ?? DEFAULT_MAX_RECEIVE_MESSAGE_LENGTH;
+    this.maxUnpushedReadMessagesBytes = 4 * maxReceiveMessageLength;
     this.decoder = new StreamDecoder(maxReceiveMessageLength);
     http2Stream.on('response', (headers, flags) => {
       if (this.traceEnabled) {
@@ -481,6 +501,18 @@ export class Http2SubchannelCall implements SubchannelCall {
         );
       }
       this.unpushedReadMessages.push(messageBytes);
+      this.unpushedReadMessagesBytes += messageBytes.length;
+      /* The application is not reading, so nothing drains this buffer.
+       * Pause the HTTP/2 stream once the buffered bytes exceed the
+       * budget: pausing stops 'data' events (and the WINDOW_UPDATEs
+       * that go with them), so HTTP/2 flow control throttles the
+       * server instead of letting the buffer grow without bound.
+       * startRead() resumes the stream once the buffer is drained. */
+      if (
+        this.unpushedReadMessagesBytes > this.maxUnpushedReadMessagesBytes
+      ) {
+        this.http2Stream!.pause();
+      }
     }
   }
 
@@ -618,6 +650,7 @@ export class Http2SubchannelCall implements SubchannelCall {
     this.canPush = true;
     if (this.unpushedReadMessages.length > 0) {
       const nextMessage: Buffer = this.unpushedReadMessages.shift()!;
+      this.unpushedReadMessagesBytes -= nextMessage.length;
       this.push(nextMessage);
       return;
     }
