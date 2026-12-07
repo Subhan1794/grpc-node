@@ -69,6 +69,17 @@ const {
 
 const KEEPALIVE_TIMEOUT_MS = 20000;
 
+/**
+ * Grace period after `Http2Transport.shutdown()` calls `session.close()`
+ * before the session is destroyed if it is still open. A graceful close
+ * waits for in-flight streams to end, and a hung stream never ends, so
+ * without this bound the session — and the client process — stays open
+ * forever. Five seconds preserves graceful drain for calls that can
+ * finish (an idle session closes in ~20–47 ms; a call with a deadline
+ * releases at its deadline) while bounding the hung-stream case.
+ */
+const SHUTDOWN_GRACE_MS = 5000;
+
 export interface CallEventTracker {
   addMessageSent(): void;
   addMessageReceived(): void;
@@ -684,6 +695,23 @@ class Http2Transport implements Transport {
   shutdown() {
     this.session.close();
     unregisterChannelzRef(this.channelzRef);
+    /* A graceful close waits for in-flight streams to end. If a stream
+     * is hung (server never responds, no deadline on the call), the
+     * session never closes, the socket stays open, the in-flight call
+     * never settles, and the client process cannot exit. Destroy the
+     * session after a bounded grace period if it is still open. The
+     * timer is unrefed so it never keeps the process alive by itself,
+     * and it is cleared if the session closes gracefully first. */
+    const session = this.session;
+    const destroyTimer = setTimeout(() => {
+      if (!session.destroyed) {
+        session.destroy();
+      }
+    }, SHUTDOWN_GRACE_MS);
+    destroyTimer.unref();
+    session.once('close', () => {
+      clearTimeout(destroyTimer);
+    });
   }
 }
 
